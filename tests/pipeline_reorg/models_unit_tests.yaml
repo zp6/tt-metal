@@ -211,15 +211,19 @@
 - name: Gemma-4-E2B unit tests
   cmd: |
     uv pip install -r models/demos/gemma4/requirements.txt
-    export HF_HUB_OFFLINE=1 HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-E2B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-E2B-it
+    # HF_HUB_OFFLINE=0 overrides the impl workflow's container env so that the
+    # model config.json can be fetched from hf.co when a BH runner's local
+    # /mnt/MLPerf cache is missing the model. Weights still come from the
+    # populated tt_cache path; only the small config files round-trip.
+    export HF_HUB_OFFLINE=0 HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-E2B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-E2B-it
     pytest --timeout 600 models/demos/gemma4/tests/unit/
   model: gemma-4-e2b
   skus:
     wh_n150:
-      timeout: 5
+      timeout: 10
       tier: 2
     bh_p150:
-      timeout: 5
+      timeout: 10
       tier: 2
   owner_id: U08TJ70UFRT # Harry Andrews
   team: models
@@ -227,7 +231,7 @@
 - name: Gemma-4-E4B unit tests
   cmd: |
     uv pip install -r models/demos/gemma4/requirements.txt
-    export HF_HUB_OFFLINE=1 HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-E4B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-E4B-it
+    export HF_HUB_OFFLINE=0 HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-E4B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-E4B-it
     pytest --timeout 600 models/demos/gemma4/tests/unit/
   model: gemma-4-e4b
   skus:
@@ -250,7 +254,7 @@
 - name: Gemma-4-26B-A4B unit tests
   cmd: |
     uv pip install -r models/demos/gemma4/requirements.txt
-    export HF_HUB_OFFLINE=1 HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-26B-A4B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-26B-A4B-it
+    export HF_HUB_OFFLINE=0 HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-26B-A4B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-26B-A4B-it
     pytest --timeout 900 models/demos/gemma4/tests/unit/
   model: gemma-4-26b-a4b
   skus:
@@ -272,7 +276,7 @@
 - name: Gemma-4-31B unit tests
   cmd: |
     uv pip install -r models/demos/gemma4/requirements.txt
-    export HF_HUB_OFFLINE=1 HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-31B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-31B-it
+    export HF_HUB_OFFLINE=0 HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-31B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-31B-it
     pytest --timeout 900 models/demos/gemma4/tests/unit/
   model: gemma-4-31b
   skus:
