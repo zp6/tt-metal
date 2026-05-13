@@ -32,7 +32,6 @@ Tests:
 
 import pytest
 import torch
-from loguru import logger
 
 import ttnn
 from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_pcc
@@ -82,7 +81,6 @@ def _torch_sdpa_reference(q, k, v, cur_pos, scale):
     """
     B = q.shape[1]
     num_q_heads = q.shape[2]
-    head_dim = q.shape[3]
     num_kv_heads = k.shape[1]
     head_dim_v = v.shape[3]
     repeat = num_q_heads // num_kv_heads
@@ -111,7 +109,7 @@ def _paged_layout(unshuffled_per_user, page_table, num_kv_heads, block_size, hea
     """
     B = unshuffled_per_user.shape[0]
     max_num_blocks_per_seq = unshuffled_per_user.shape[2] // block_size
-    max_num_blocks = page_table.shape[0] * page_table.shape[1] // B if False else int(page_table.max().item() + 1)
+    max_num_blocks = int(page_table.max().item() + 1)
     paged = torch.zeros(max_num_blocks, num_kv_heads, block_size, head_dim, dtype=unshuffled_per_user.dtype)
     for b in range(B):
         for vb in range(max_num_blocks_per_seq):
