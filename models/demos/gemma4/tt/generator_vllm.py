@@ -1,15 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-from types import MethodType
-
-import torch
-import torch.nn.functional as F
-
 import ttnn
 from models.demos.gemma4.tt.common import create_tt_model
-from models.tt_transformers.tt.generator import Generator, create_submeshes
-from models.tt_transformers.tt.generator_vllm import allocate_vllm_kv_cache
+from models.tt_transformers.tt.generator import create_submeshes
+from models.tt_transformers.tt.generator_vllm import HybridAttentionForCausalLM, allocate_vllm_kv_cache
 
 
 class _Gemma4VllmOptimizations:
@@ -17,197 +12,6 @@ class _Gemma4VllmOptimizations:
     def get_tensor_dtype(decoder_id, tensor, prefetcher=False):
         del decoder_id, tensor, prefetcher
         return ttnn.bfloat16
-
-
-def _replicate_to_mesh(mesh_device):
-    is_mesh = hasattr(mesh_device, "shape")
-    if is_mesh and mesh_device.get_num_devices() > 1:
-        return ttnn.ReplicateTensorToMesh(mesh_device)
-    return None
-
-
-def _prepare_inputs_prefill(
-    self,
-    tokens,
-    start_pos=0,
-    page_table=None,
-    chunk_page_table=None,
-    trace_enabled=False,
-    last_token_idx=None,
-    global_user_id=None,
-    batch_size=1,
-    user_id=0,
-    batched_prefill=False,
-    **kwargs,
-):
-    del start_pos, last_token_idx, global_user_id, batch_size, user_id, batched_prefill, kwargs
-
-    device = None if trace_enabled else self.mesh_device
-    mesh_mapper = _replicate_to_mesh(self.mesh_device)
-
-    tokens_torch = tokens.to(torch.long)
-    tt_tokens = ttnn.from_torch(
-        tokens,
-        device=device,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=mesh_mapper,
-    )
-
-    tt_page_table = None
-    if page_table is not None:
-        tt_page_table = ttnn.from_torch(
-            page_table,
-            device=device,
-            dtype=ttnn.int32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=mesh_mapper,
-        )
-
-    tt_chunk_page_table = None
-    if chunk_page_table is not None:
-        tt_chunk_page_table = ttnn.from_torch(
-            chunk_page_table,
-            device=device,
-            dtype=ttnn.int32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=mesh_mapper,
-        )
-
-    self._vllm_prefill_input_ids_torch = tokens_torch
-    if self._embed_weight_cpu is not None:
-        self._vllm_prefill_embeds_torch = F.embedding(tokens_torch, self._embed_weight_cpu).float() * self.embed_scale
-    else:
-        self._vllm_prefill_embeds_torch = None
-
-    if trace_enabled:
-        return tt_tokens, None, None, tt_page_table, tt_chunk_page_table
-
-    tt_embeds = self.embed_tokens(tt_tokens)
-    if len(tt_embeds.shape) == 3:
-        tt_embeds = ttnn.unsqueeze_to_4D(tt_embeds)
-
-    tt_embeds = ttnn.to_layout(tt_embeds, ttnn.TILE_LAYOUT)
-
-    return tt_embeds, None, None, tt_page_table, tt_chunk_page_table
-
-
-def _prepare_prefill_inputs_trace(self, tokens, **kwargs):
-    return self.prepare_inputs_prefill(tokens, trace_enabled=True, **kwargs)
-
-
-def _prepare_inputs_decode_compat(self, tokens, current_pos, page_table=None):
-    decode_inputs = self._tt_vllm_prepare_inputs_decode_impl(tokens, current_pos, page_table)
-    # Compatibility with the shared TT generator: Gemma4 decode input prep can
-    # return an extra auxiliary tensor, but the common VLLM decode path still
-    # unpacks only the first four values.
-    if isinstance(decode_inputs, tuple) and len(decode_inputs) > 4:
-        return decode_inputs[:4]
-    return decode_inputs
-
-
-def _transform_and_embed_prefill_inputs_device(
-    self,
-    tokens,
-    tt_page_table,
-    tt_chunk_page_table,
-):
-    tt_embeds = self.embed_tokens(tokens)
-    if len(tt_embeds.shape) == 3:
-        tt_embeds = ttnn.unsqueeze_to_4D(tt_embeds)
-
-    tt_embeds = ttnn.to_layout(tt_embeds, ttnn.TILE_LAYOUT)
-
-    return tt_embeds, tt_page_table, tt_chunk_page_table
-
-
-def _ttnn_prefill_forward(
-    self,
-    x,
-    rot_mats_global=None,
-    rot_mats_local=None,
-    user_id=0,
-    page_table=None,
-    chunk_page_table=None,
-    chunk_start_idx=None,
-    get_last_token=-1,
-    kv_cache=None,
-    batch_size=1,
-    **kwargs,
-):
-    del rot_mats_global, rot_mats_local, chunk_page_table, chunk_start_idx, kwargs
-    return self._tt_vllm_prefill_impl(
-        x=x,
-        user_id=user_id,
-        page_table=page_table,
-        get_last_token=get_last_token,
-        kv_cache=kv_cache,
-        batch_size=batch_size,
-        input_ids_torch=self._vllm_prefill_input_ids_torch,
-        embeds_torch=self._vllm_prefill_embeds_torch,
-    )
-
-
-def _process_output_prefill(self, tt_out, last_token_idx):
-    if self.mesh_config is not None and self.mesh_config.tp > 1:
-        # Gemma4 all-gathers logits internally across TP.
-        # Read back a single device tensor.
-        torch_output = ttnn.to_torch(ttnn.get_device_tensors(tt_out)[0])
-    else:
-        torch_output = ttnn.to_torch(tt_out)
-    return torch_output[..., last_token_idx, : self.vocab_size]
-
-
-def _process_logits_after_prefill_trace(self, logits, last_token_idx):
-    get_last_token = (last_token_idx // 32) * 32
-    return ttnn.slice(
-        logits,
-        (0, 0, get_last_token, 0),
-        (1, 1, get_last_token + 32, logits.shape[-1]),
-    )
-
-
-def _process_output_decode(self, tt_out, B, S=1, is_tokens=False, is_log_probs=False):
-    if is_tokens or is_log_probs:
-        if self.mesh_config is not None and self.mesh_config.tp > 1:
-            concat_out = ttnn.to_torch(ttnn.get_device_tensors(tt_out)[0])
-        else:
-            concat_out = ttnn.to_torch(tt_out)
-        return concat_out.reshape(-1)[:B]
-
-    if self.mesh_config is not None and self.mesh_config.tp > 1:
-        # Gemma4 decode logits are already all-gathered across TP inside the
-        # model forward, so a single device tensor contains the full vocab.
-        torch_out = ttnn.to_torch(ttnn.get_device_tensors(tt_out)[0])
-    else:
-        torch_out = ttnn.to_torch(tt_out)
-
-    torch_out = torch_out[:, :, :B, : self.vocab_size].view(B, S, -1)
-    return torch_out
-
-
-def _patch_model_instance(model, model_args):
-    # The shared TT vLLM cache allocator expects each model instance to expose
-    # its config through `model.args`, matching the text transformer wrappers.
-    model.args = model_args
-    model._tt_vllm_prefill_impl = model.ttnn_prefill_forward
-    model._tt_vllm_prepare_inputs_decode_impl = model.prepare_inputs_decode
-    model.prepare_inputs_prefill = MethodType(_prepare_inputs_prefill, model)
-    model.prepare_prefill_inputs_trace = MethodType(_prepare_prefill_inputs_trace, model)
-    model.prepare_inputs_decode = MethodType(_prepare_inputs_decode_compat, model)
-    model.transform_and_embed_prefill_inputs_device = MethodType(_transform_and_embed_prefill_inputs_device, model)
-    model.ttnn_prefill_forward = MethodType(_ttnn_prefill_forward, model)
-    model.process_logits_after_prefill_trace = MethodType(_process_logits_after_prefill_trace, model)
-    model.process_output_prefill = MethodType(_process_output_prefill, model)
-    model.process_output_decode = MethodType(_process_output_decode, model)
-    # Gemma4 decode traces use host-computed embeddings and positions rather
-    # than a mutable token buffer, so replay must refresh inputs every step.
-    model._tt_vllm_always_refresh_decode_trace_inputs = True
-    # Keep the vLLM bringup on the same host-sampling path as the working
-    # dedicated Gemma4 generator until on-device sampling is proven correct.
-    model._supports_on_device_sampling = False
-    model._vllm_prefill_input_ids_torch = None
-    model._vllm_prefill_embeds_torch = None
 
 
 def _patch_model_args(model_args, mesh_device, max_batch_size, max_seq_len, model_path):
@@ -222,7 +26,18 @@ def _patch_model_args(model_args, mesh_device, max_batch_size, max_seq_len, mode
     model_args.is_llama_vision = lambda: False
 
 
-class Gemma4ForCausalLM(Generator):
+class Gemma4ForCausalLM(HybridAttentionForCausalLM):
+    """Gemma4 — hybrid attention (sliding-window + full).
+
+    Gemma4's decoder alternates ``sliding_attention`` and ``full_attention``
+    layers per ``hf_config.layer_types``, so the bridge inherits from
+    :class:`HybridAttentionForCausalLM` to opt into vLLM's hybrid kv cache
+    manager. ``get_kv_cache_spec`` is inherited; layer-routed page tables
+    flow through the model's ``_active_page_tables_per_layer`` stash and
+    are picked up inside ``Gemma4Model.{ttnn_prefill_forward,
+    ttnn_decode_forward}`` (mirrors the gpt-oss bridge).
+    """
+
     model_capabilities = {
         "supports_prefix_caching": False,
         "supports_async_decode": False,
@@ -234,6 +49,248 @@ class Gemma4ForCausalLM(Generator):
         # standalone demo. Do not split sampling into a second trace that
         # assumes the first trace input tensor is a token buffer.
         self.enable_split_sampling = False
+
+    def _get_prefill_user_page_table(
+        self,
+        page_table,
+        kv_cache,
+        prefill_len,
+        trace_enabled=False,
+        prefill_seq_len=None,
+        use_batched_prefill=False,
+        user_id=None,
+        padded_batch_size=None,
+    ):
+        """Override the shared Generator helper to size/slice the
+        per-user page table to the *smallest* effective block_size in
+        the model, not the cache's declared block_size.
+
+        Background: ``Generator._get_prefill_user_page_table`` slices
+        the page_table to ``cdiv(prefill_seq_len, get_block_size(kv_cache))``
+        columns, where ``get_block_size`` reads ``kv_cache[0][0].shape[2]``
+        — the declared block_size of layer 0's K cache. Under vLLM's
+        hybrid kv-cache-groups manager that's the buffer's *allocation*
+        block_size, which for Gemma4-E2B is sliding's 128 (sliding
+        layers come first in the layer order and their spec wins the
+        shared buffer's shape). But full-attention layers operate
+        through a view with effective block_size=64 (see
+        ``attention/{prefill,decode}.py``), and ``paged_fill_cache``
+        validates ``input_seq_len <= max_num_blocks_per_seq *
+        effective_block_size``. With the legacy slice the full layer
+        sees too few blocks and the validator fires.
+
+        Use the smallest effective block_size across all attention
+        layers — same invariant the warmup ``_mock_tokens`` override
+        uses — so the slice covers every layer's needs.
+        """
+        import torch
+
+        if use_batched_prefill:
+            return super()._get_prefill_user_page_table(
+                page_table,
+                kv_cache,
+                prefill_len,
+                trace_enabled=trace_enabled,
+                prefill_seq_len=prefill_seq_len,
+                use_batched_prefill=use_batched_prefill,
+                user_id=user_id,
+                padded_batch_size=padded_batch_size,
+            )
+
+        # Per-user (non-batched) path: replicate the base behavior but
+        # with effective block_size instead of ``get_block_size``.
+        from models.tt_transformers.tt.common import num_blocks_in_seq
+
+        cache = kv_cache[0][0]  # layer 0, K (HMA-shared across specs)
+        cache_block_size = cache.shape[2]
+        cache_head_dim = cache.shape[-1]
+        # Layer 0's model_args isn't accessible from here, so locate
+        # the matching submodel by identity (the same trick used in
+        # ``_mock_tokens``). For batch_size=1 (the only path we
+        # exercise here) the submodel is index 0.
+        head_dims = {layer.self_attn.config.head_dim for layer in self.model[0].layers}
+        max_head_dim = max(head_dims)
+        effective_block_size = cache_block_size * cache_head_dim // max_head_dim
+
+        target_prefill_len = prefill_seq_len if prefill_seq_len is not None else prefill_len
+        num_blocks = num_blocks_in_seq(target_prefill_len, effective_block_size)
+        if page_table.shape[1] < num_blocks:
+            padding = torch.ones(1, num_blocks - page_table.shape[1], dtype=torch.int32) * -1
+            page_table = torch.cat([page_table, padding], dim=1)
+        return page_table[:, :num_blocks]
+
+    def _mock_tokens(self, batch_size, seq_len, kv_cache, model_id):
+        """Override warmup page_table sizing for the hybrid-kv-cache-groups
+        path.
+
+        Warmup must produce a page_table whose shape matches the *runtime*
+        legacy page_table shape (``model_input.block_tables`` =
+        ``block_tables_per_group[0]`` in the plugin), because the decode
+        trace captures device tensors at warmup shapes and ``copy_host_to_device``
+        asserts shape-equality on every replay. The runtime per-group
+        block_table for layer 0's group has width
+        ``cdiv(max_model_len, group_block_size_after_unification)``; for
+        Gemma4-E2B layer 0 is sliding and the unifier doubled sliding's
+        block_size from ``cache_config.block_size`` to match the larger
+        full-attn page size (sliding head_dim=256 → 128 block_size;
+        full head_dim=512 → 64 block_size). The cache tensor's declared
+        ``shape[2]`` is that post-unification block_size, so reading
+        directly from layer 0's K-cache shape gives the right value.
+
+        The full-attention layers operate through a view with the smaller
+        effective block_size (= ``cache.shape[2] * cache.shape[-1] // full_head_dim``
+        = 64), but their per-layer block_table is *padded* to the same width
+        by the plugin's ``_block_tables_per_layer`` — so a single warmup
+        width still aligns every layer's persistent buffer. The smaller
+        effective block_size narrows the kernel's ``input_seq_len <=
+        max_num_blocks_per_seq * block_size`` validation budget; warmup
+        chunks stay well under that limit, and full-coverage of
+        ``max_model_len`` for full-attn would require sizing the per-layer
+        table separately (separate work).
+        """
+        import torch
+
+        from models.tt_transformers.tt.common import num_blocks_in_seq
+
+        ret = {
+            "tokens": torch.zeros(batch_size, seq_len, dtype=torch.long),
+            "prompt_lens": torch.tensor([seq_len] * batch_size, dtype=torch.long),
+            "empty_slots": list(range(batch_size)),
+        }
+
+        page_table_warmup = None
+        if kv_cache is not None and kv_cache[model_id] is not None:
+            cache = kv_cache[model_id][0][0]  # layer 0, K
+            cache_block_size = cache.shape[2]
+            # Match the plugin's runtime page_table width for layer 0's
+            # group: ``cdiv(max_seq_len, declared_block_size)``.
+            max_seq_len = self.model_args[model_id].max_seq_len
+            num_blocks = num_blocks_in_seq(max_seq_len, cache_block_size)
+            page_table_warmup = torch.zeros(batch_size, num_blocks, dtype=torch.int32)
+
+        ret["page_table"] = page_table_warmup
+        return ret
+
+    # ── vLLM ``VllmModelForTextGeneration`` protocol shim ────────────────
+    #
+    # vLLM's ``is_text_generation_model`` predicate checks for
+    # ``embed_input_ids``, ``forward(input_ids, positions)``, and
+    # ``compute_logits`` on the resolved model class — that's how upstream
+    # ``runner_type=="generate"`` validates a model is generative. Other TT
+    # models (Gemma3, GptOss, etc.) get away without these because vLLM
+    # finds an upstream torch implementation in its registry first and uses
+    # *that* class for inspection, while the plugin's ``TT``-prefix logic
+    # routes execution to the TT class. Gemma4 has no upstream vLLM impl,
+    # so the inspection has to land on this class.
+    #
+    # Actual execution on the TT path goes through ``prefill_forward`` /
+    # ``decode_forward`` (called by the TT runner via the
+    # ``HybridAttentionForCausalLM`` overrides above), so these stubs are
+    # never invoked. They exist purely to satisfy the protocol check.
+    def embed_input_ids(self, input_ids):  # pragma: no cover - protocol shim
+        raise NotImplementedError(
+            "Gemma4ForCausalLM is a TT bridge; embeddings happen on TT via "
+            "prefill_forward / decode_forward, not through this method."
+        )
+
+    def forward(self, input_ids, positions, **kwargs):  # pragma: no cover - protocol shim
+        raise NotImplementedError(
+            "Gemma4ForCausalLM is a TT bridge; the TT runner invokes "
+            "prefill_forward / decode_forward, not forward()."
+        )
+
+    def compute_logits(self, hidden_states, **kwargs):  # pragma: no cover - protocol shim
+        raise NotImplementedError(
+            "Gemma4ForCausalLM is a TT bridge; logits are produced on TT "
+            "and surfaced through prefill_forward / decode_forward."
+        )
+
+    @classmethod
+    def get_kv_cache_spec(cls, vllm_config):
+        """Build per-layer KVCacheSpec, honoring Gemma4's per-layer-type
+        differences in ``head_dim`` and ``num_kv_heads``.
+
+        The base ``HybridAttentionForCausalLM.get_kv_cache_spec`` assumes
+        all layers share one ``head_size`` / ``num_kv_heads`` (only the
+        sliding-vs-full *spec class* changes). That's true for Gemma3 but
+        not Gemma4: sliding layers use ``head_dim`` (256 on E2B/E4B),
+        full layers use ``global_head_dim`` (512). Sliding and full also
+        each have their own ``num_key_value_heads`` (with the full count
+        falling back to the sliding count when ``num_global_key_value_heads``
+        is unset). Emitting one uniform spec made the K tensor produced
+        by full-attention layers mismatch the cache shape and trip
+        ``Last dim of input tensor must match last dim of cache tensor``
+        in ``paged_update_cache``.
+
+        vLLM's hybrid kv cache manager handles the resulting
+        non-uniform-shape grouping fine (sliding layers form one group,
+        full layers another), so the only thing that needs to differ
+        between groups is the spec — block_size stays uniform.
+        """
+        from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+        from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+
+        model_config = vllm_config.model_config
+        cache_config = vllm_config.cache_config
+        parallel_config = vllm_config.parallel_config
+
+        hf_config = model_config.hf_config
+        text_config = getattr(hf_config, "text_config", hf_config)
+        layer_types = getattr(text_config, "layer_types", None)
+        if layer_types is None:
+            raise ValueError(
+                f"{cls.__name__}.get_kv_cache_spec requires "
+                "hf_config.text_config.layer_types (one of 'full_attention' / "
+                "'sliding_attention' per layer); none found on this model"
+            )
+
+        sliding_kv_heads = text_config.num_key_value_heads
+        sliding_head_dim = text_config.head_dim
+        sliding_window = getattr(text_config, "sliding_window", None)
+        full_kv_heads = getattr(text_config, "num_global_key_value_heads", None) or sliding_kv_heads
+        full_head_dim = getattr(text_config, "global_head_dim", None) or sliding_head_dim
+
+        tp = parallel_config.tensor_parallel_size
+        sliding_kv_heads_per_dev = sliding_kv_heads // tp
+        full_kv_heads_per_dev = full_kv_heads // tp
+
+        dtype = (
+            model_config.dtype
+            if cache_config.cache_dtype == "auto"
+            else STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
+        )
+        block_size = cache_config.block_size
+
+        spec_per_layer = {}
+        for i, lt in enumerate(layer_types):
+            name = f"model.layers.{i}.self_attn"
+            if lt == "sliding_attention":
+                if sliding_window is None:
+                    raise ValueError(
+                        f"layer_types[{i}] is 'sliding_attention' but "
+                        f"hf_config.sliding_window is None on {cls.__name__}"
+                    )
+                spec_per_layer[name] = SlidingWindowSpec(
+                    block_size=block_size,
+                    num_kv_heads=sliding_kv_heads_per_dev,
+                    head_size=sliding_head_dim,
+                    dtype=dtype,
+                    sliding_window=sliding_window,
+                )
+            elif lt == "full_attention":
+                spec_per_layer[name] = FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=full_kv_heads_per_dev,
+                    head_size=full_head_dim,
+                    dtype=dtype,
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported layer_type {lt!r} at layer {i} on "
+                    f"{cls.__name__}; expected 'full_attention' or "
+                    "'sliding_attention'"
+                )
+        return spec_per_layer
 
     @classmethod
     def initialize_vllm_model(
@@ -275,7 +332,9 @@ class Gemma4ForCausalLM(Generator):
                 max_seq_len=max_seq_len,
                 model_path=model_path,
             )
-            _patch_model_instance(model_i, model_args_i)
+            # The shared TT vLLM cache allocator reads ``model.args.optimizations``;
+            # mirror the text-transformer wrappers by exposing model_args here.
+            model_i.args = model_args_i
             model_args.append(model_args_i)
             model.append(model_i)
 
@@ -285,16 +344,127 @@ class Gemma4ForCausalLM(Generator):
     def cache_path(self):
         return self.model_args[0].weight_cache_path(ttnn.bfloat16)
 
-    def prefill_forward(self, *args, **kwargs):
-        return super().prefill_forward_text(*args, **kwargs)
+    def prefill_forward(self, *args, page_tables_per_layer=None, **kwargs):
+        page_tables_per_layer = self._build_per_layer_page_tables(page_tables_per_layer, kwargs.get("page_table"))
+        per_submesh = self._chunk_page_tables_per_dp(page_tables_per_layer)
+        # Push the per-layer block IDs into the persistent device buffers
+        # *before* entering ``Generator.prefill_forward_text`` — that path
+        # may execute a captured trace, which reads block IDs from the
+        # persistent addresses and forbids in-trace writes. Allocation
+        # happens lazily inside ``Gemma4Model._page_tables_to_ttnn`` the
+        # first time the inner forward runs.
+        if per_submesh is not None:
+            for m, pt_for_submesh in zip(self.model, per_submesh):
+                m.update_persistent_per_layer_page_tables(pt_for_submesh)
+        with self._route_per_layer_page_tables(per_submesh):
+            return super().prefill_forward_text(**kwargs)
 
-    def decode_forward(self, *args, **kwargs):
-        return super().decode_forward(*args, **kwargs)
+    def decode_forward(self, *args, page_tables_per_layer=None, **kwargs):
+        page_tables_per_layer = self._build_per_layer_page_tables(page_tables_per_layer, kwargs.get("page_table"))
+        per_submesh = self._chunk_page_tables_per_dp(page_tables_per_layer)
+        if per_submesh is not None:
+            for m, pt_for_submesh in zip(self.model, per_submesh):
+                m.update_persistent_per_layer_page_tables(pt_for_submesh)
+        with self._route_per_layer_page_tables(per_submesh):
+            # Skip ``HybridAttentionForCausalLM.decode_forward``, which is a
+            # NotImplementedError placeholder; route to ``Generator``'s
+            # actual decode implementation.
+            return super(HybridAttentionForCausalLM, self).decode_forward(*args, **kwargs)
 
     def allocate_kv_cache(self, *args, **kwargs):
+        # Legacy uniform path (vLLM falls back here when ``get_kv_cache_spec``
+        # isn't consulted). The hybrid path uses ``allocate_kv_cache_per_layer``
+        # inherited from :class:`HybridAttentionForCausalLM`.
         return allocate_vllm_kv_cache(
             *args,
             **kwargs,
             dp_model=self.model,
             tt_cache_path=self.cache_path,
         )
+
+    def allocate_kv_cache_per_layer(self, per_layer_specs):
+        """Allocate per-layer KV cache, then alias KV-shared layers to
+        their source layer's buffer.
+
+        Gemma4-E2B / -E4B have a Gemma3n-style "num_kv_shared_layers"
+        optimization where the last N layers reuse an earlier layer's
+        K/V instead of computing+storing their own. The model side
+        encodes this via ``self.kv_shared_layer_map`` (layer_idx →
+        source_idx) and ``attention/{prefill,decode}.py`` skips
+        ``paged_{fill,update}_cache`` whenever a layer is flagged as
+        shared. vLLM's hybrid kv-cache manager is unaware of this
+        TT-specific reuse and allocates a distinct buffer for every
+        layer; without the post-allocator alias the shared layers'
+        SDPA reads land on zero-initialized buffers.
+
+        Important: aliasing the buffer is *necessary but not sufficient*.
+        Source and shared layers share an attention *type* (sliding or
+        full), but vLLM's hybrid manager constructs more groups than
+        just "one per type" — for Gemma4-E2B with 35 layers in the
+        4-sliding-then-1-full pattern, vLLM produces 5 groups of 7
+        layers each (4 sliding sub-groups + 1 full group), and each
+        physical tensor is shared by one layer from each group. That
+        means layer 13 (sliding, in group[3]) and layer 15 (sliding,
+        in group[0]) have *different* per-layer page_tables, so
+        aliasing only the buffer leaves layer 15 reading the wrong
+        slot of the shared tensor — whatever group[0]'s layer 10 wrote
+        there, not what layer 13 wrote. The buffer alias must be
+        paired with a per-layer-page-table alias in
+        :meth:`_block_tables_per_layer_with_kv_share` so the shared
+        layer indexes the buffer the same way the source did.
+        """
+        kv_cache = super().allocate_kv_cache_per_layer(per_layer_specs)
+        for submesh_idx, submesh_kv in enumerate(kv_cache):
+            kv_shared_map = getattr(self.model[submesh_idx], "kv_shared_layer_map", None)
+            if not kv_shared_map:
+                continue
+            for layer_idx, source_idx in kv_shared_map.items():
+                submesh_kv[layer_idx] = submesh_kv[source_idx]
+        return kv_cache
+
+    def _build_per_layer_page_tables(self, page_tables_per_layer, legacy_page_table):
+        """Compose the inherited per-layer broadcast/passthrough with
+        the Gemma4-specific kv-share alias.
+
+        Composition logic, kept in one place so
+        :meth:`prefill_forward` / :meth:`decode_forward` each take one
+        call instead of remembering to chain two helpers:
+
+        1. :meth:`HybridAttentionForCausalLM._ensure_page_tables_per_layer`
+           — broadcast a legacy single ``page_table`` to per-layer when
+           the plugin only sent the legacy view (warmup, tests).
+        2. :meth:`_apply_kv_share_to_per_layer_page_tables` — for every
+           ``(shared_idx, source_idx)`` in the model's
+           ``kv_shared_layer_map``, re-point the shared layer's
+           page_table at the source's. See the
+           :meth:`allocate_kv_cache_per_layer` docstring for why
+           aliasing the buffer alone leaves the shared layer reading
+           a different layer's slot of the shared HMA tensor.
+        """
+        page_tables_per_layer = self._ensure_page_tables_per_layer(page_tables_per_layer, legacy_page_table)
+        return self._apply_kv_share_to_per_layer_page_tables(page_tables_per_layer)
+
+    def _apply_kv_share_to_per_layer_page_tables(self, page_tables_per_layer):
+        """Replace every kv-shared layer's per-layer page_table with
+        its source layer's per-layer page_table.
+
+        The buffer alias in :meth:`allocate_kv_cache_per_layer` makes
+        ``caches[shared] is caches[source]``; this method makes
+        ``page_tables[shared] is page_tables[source]``. Together they
+        ensure the shared layer reads exactly the (buffer, block IDs)
+        the source layer wrote — without this, the shared layer reads
+        the slot in the HMA-shared buffer that the layer in its own
+        kv-cache sub-group wrote, which is some other layer's K/V.
+        See [[gemma4-kv-share-page-table-alias]] for the diagnosis
+        path.
+        """
+        if not page_tables_per_layer:
+            return page_tables_per_layer
+        kv_shared_map = getattr(self.model[0], "kv_shared_layer_map", None) or {}
+        if not kv_shared_map:
+            return page_tables_per_layer
+        out = list(page_tables_per_layer)
+        for layer_idx, source_idx in kv_shared_map.items():
+            if 0 <= layer_idx < len(out) and 0 <= source_idx < len(out):
+                out[layer_idx] = out[source_idx]
+        return out
