@@ -218,6 +218,9 @@
     wh_n150:
       timeout: 5
       tier: 2
+    bh_p150:
+      timeout: 5
+      tier: 2
   owner_id: U08TJ70UFRT # Harry Andrews
   team: models
 
@@ -235,6 +238,12 @@
     # wh_n300:
     #   timeout: 5
     #   tier: 2
+    bh_p300:
+      timeout: 10
+      tier: 2
+    bh_quietbox_2:
+      timeout: 10
+      tier: 2
   owner_id: U08TJ70UFRT # Harry Andrews
   team: models
 
@@ -248,6 +257,15 @@
     wh_llmbox:
       timeout: 15
       tier: 2
+    bh_quietbox_2:
+      timeout: 15
+      tier: 2
+    bh_llmbox:
+      timeout: 15
+      tier: 2
+    bh_galaxy:
+      timeout: 15
+      tier: 2
   owner_id: U08TJ70UFRT # Harry Andrews
   team: models
 
@@ -259,6 +277,15 @@
   model: gemma-4-31b
   skus:
     wh_llmbox:
+      timeout: 15
+      tier: 2
+    bh_quietbox_2:
+      timeout: 15
+      tier: 2
+    bh_llmbox:
+      timeout: 15
+      tier: 2
+    bh_galaxy:
       timeout: 15
       tier: 2
   owner_id: U08TJ70UFRT # Harry Andrews
