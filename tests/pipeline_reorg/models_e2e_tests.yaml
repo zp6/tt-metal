@@ -316,7 +316,7 @@
 - name: Gemma-4-E2B e2e tests
   cmd: |
     uv pip install -r models/demos/gemma4/requirements.txt
-    export HF_HUB_OFFLINE=0 HF_HUB_CACHE=/work/.cache/huggingface/hub HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-E2B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-E2B-it
+    export HF_HUB_OFFLINE=0 HF_HUB_CACHE=/work/.cache/huggingface/hub HF_HOME=/work/.cache/huggingface HF_MODEL=google/gemma-4-E2B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-E2B-it
     pytest -s --timeout 1000 models/demos/gemma4/demo/text_demo.py::test_demo
   model: gemma-4-e2b
   skus:
@@ -332,7 +332,7 @@
 - name: Gemma-4-E4B e2e tests
   cmd: |
     uv pip install -r models/demos/gemma4/requirements.txt
-    export HF_HUB_OFFLINE=0 HF_HUB_CACHE=/work/.cache/huggingface/hub HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-E4B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-E4B-it
+    export HF_HUB_OFFLINE=0 HF_HUB_CACHE=/work/.cache/huggingface/hub HF_HOME=/work/.cache/huggingface HF_MODEL=google/gemma-4-E4B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-E4B-it
     pytest -s --timeout 1000 models/demos/gemma4/demo/text_demo.py::test_demo
   model: gemma-4-e4b
   skus:
@@ -355,7 +355,7 @@
 - name: Gemma-4-26B-A4B e2e tests
   cmd: |
     uv pip install -r models/demos/gemma4/requirements.txt
-    export HF_HUB_OFFLINE=0 HF_HUB_CACHE=/work/.cache/huggingface/hub HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-26B-A4B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-26B-A4B-it
+    export HF_HUB_OFFLINE=0 HF_HUB_CACHE=/work/.cache/huggingface/hub HF_HOME=/work/.cache/huggingface HF_MODEL=google/gemma-4-26B-A4B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-26B-A4B-it
     pytest -s --timeout 1500 models/demos/gemma4/demo/text_demo.py::test_demo
   model: gemma-4-26b-a4b
   skus:
@@ -377,7 +377,7 @@
 - name: Gemma-4-31B e2e tests
   cmd: |
     uv pip install -r models/demos/gemma4/requirements.txt
-    export HF_HUB_OFFLINE=0 HF_HUB_CACHE=/work/.cache/huggingface/hub HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-31B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-31B-it
+    export HF_HUB_OFFLINE=0 HF_HUB_CACHE=/work/.cache/huggingface/hub HF_HOME=/work/.cache/huggingface HF_MODEL=google/gemma-4-31B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-31B-it
     pytest -s --timeout 1500 models/demos/gemma4/demo/text_demo.py::test_demo
   model: gemma-4-31b
   skus:
