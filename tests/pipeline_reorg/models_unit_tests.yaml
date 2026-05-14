@@ -216,9 +216,13 @@
     # AutoModelForCausalLM.from_pretrained — they run in the e2e job instead
     # so the unit suite can stay weight-free and self-contained on the
     # checked-in config.json.
+    # test_bridge_* in test_vllm_parity.py import generator_vllm which needs
+    # the vllm package; vllm is not installed in this CI image, so skip them
+    # here (they still run in environments that have vllm).
     pytest --timeout 600 \
       --ignore=models/demos/gemma4/tests/unit/test_lm_head.py \
       --deselect models/demos/gemma4/tests/unit/test_model.py::test_full_model \
+      -k "not test_bridge_" \
       models/demos/gemma4/tests/unit/
   model: gemma-4-e2b
   skus:
@@ -238,6 +242,7 @@
     pytest --timeout 600 \
       --ignore=models/demos/gemma4/tests/unit/test_lm_head.py \
       --deselect models/demos/gemma4/tests/unit/test_model.py::test_full_model \
+      -k "not test_bridge_" \
       models/demos/gemma4/tests/unit/
   model: gemma-4-e4b
   skus:
@@ -264,6 +269,7 @@
     pytest --timeout 900 \
       --ignore=models/demos/gemma4/tests/unit/test_lm_head.py \
       --deselect models/demos/gemma4/tests/unit/test_model.py::test_full_model \
+      -k "not test_bridge_" \
       models/demos/gemma4/tests/unit/
   model: gemma-4-26b-a4b
   skus:
@@ -289,6 +295,7 @@
     pytest --timeout 900 \
       --ignore=models/demos/gemma4/tests/unit/test_lm_head.py \
       --deselect models/demos/gemma4/tests/unit/test_model.py::test_full_model \
+      -k "not test_bridge_" \
       models/demos/gemma4/tests/unit/
   model: gemma-4-31b
   skus:
