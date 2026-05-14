@@ -43,3 +43,11 @@ systems:
     name: "QuietBox 2 (2xP300)"
     weights-cache-mode: local-disk
     num_devices: 4
+  - sku: bh_galaxy
+    name: "Galaxy (32xP150)"
+    weights-cache-mode: local-disk
+    num_devices: 32
+  - sku: bh_galaxy_perf
+    name: "Galaxy (32xP150)"
+    weights-cache-mode: cloud-mlperf
+    num_devices: 32

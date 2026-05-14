@@ -211,7 +211,7 @@
 - name: Gemma-4-E2B unit tests
   cmd: |
     uv pip install -r models/demos/gemma4/requirements.txt
-    export HF_HUB_OFFLINE=0 HF_HUB_CACHE=/work/.cache/huggingface/hub HF_HOME=/work/.cache/huggingface HF_MODEL=google/gemma-4-E2B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-E2B-it
+    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-E2B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-E2B-it
     pytest --timeout 600 models/demos/gemma4/tests/unit/
   model: gemma-4-e2b
   skus:
@@ -227,7 +227,7 @@
 - name: Gemma-4-E4B unit tests
   cmd: |
     uv pip install -r models/demos/gemma4/requirements.txt
-    export HF_HUB_OFFLINE=0 HF_HUB_CACHE=/work/.cache/huggingface/hub HF_HOME=/work/.cache/huggingface HF_MODEL=google/gemma-4-E4B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-E4B-it
+    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-E4B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-E4B-it
     pytest --timeout 600 models/demos/gemma4/tests/unit/
   model: gemma-4-e4b
   skus:
@@ -250,7 +250,7 @@
 - name: Gemma-4-26B-A4B unit tests
   cmd: |
     uv pip install -r models/demos/gemma4/requirements.txt
-    export HF_HUB_OFFLINE=0 HF_HUB_CACHE=/work/.cache/huggingface/hub HF_HOME=/work/.cache/huggingface HF_MODEL=google/gemma-4-26B-A4B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-26B-A4B-it
+    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-26B-A4B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-26B-A4B-it
     pytest --timeout 900 models/demos/gemma4/tests/unit/
   model: gemma-4-26b-a4b
   skus:
@@ -260,7 +260,7 @@
     bh_quietbox_2:
       timeout: 15
       tier: 2
-    bh_llmbox:
+    bh_loudbox:
       timeout: 15
       tier: 2
     bh_galaxy:
@@ -272,7 +272,7 @@
 - name: Gemma-4-31B unit tests
   cmd: |
     uv pip install -r models/demos/gemma4/requirements.txt
-    export HF_HUB_OFFLINE=0 HF_HUB_CACHE=/work/.cache/huggingface/hub HF_HOME=/work/.cache/huggingface HF_MODEL=google/gemma-4-31B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-31B-it
+    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-31B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-31B-it
     pytest --timeout 900 models/demos/gemma4/tests/unit/
   model: gemma-4-31b
   skus:
@@ -282,7 +282,7 @@
     bh_quietbox_2:
       timeout: 15
       tier: 2
-    bh_llmbox:
+    bh_loudbox:
       timeout: 15
       tier: 2
     bh_galaxy:
