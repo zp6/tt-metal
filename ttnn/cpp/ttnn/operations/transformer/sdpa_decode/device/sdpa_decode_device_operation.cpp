@@ -213,10 +213,7 @@ void SdpaDecodeDeviceOperation::validate_on_program_cache_miss(
 
         TT_FATAL(k_shape[2] == v_shape[2], "K and V must have same block size");
 
-        // ``block_size_override`` only makes sense in paged mode (paged
-        // attention IS this branch); reject it for MLA for now —
-        // hybrid kv-cache-groups with MLA isn't a user case yet and the
-        // extra coverage would multiply the test matrix.
+        // block_size_override + MLA not yet exercised; reject until needed.
         if (operation_attributes.block_size_override.has_value()) {
             TT_FATAL(!use_mla, "block_size_override is not supported with multi-latent attention");
         }
@@ -232,18 +229,15 @@ void SdpaDecodeDeviceOperation::validate_on_program_cache_miss(
                     operation_attributes.head_dim_v.value());
             }
         } else if (operation_attributes.block_size_override.has_value()) {
-            // Flexible-geometry path: cache may have been allocated with a
-            // different ``(block_size, head_dim)`` view than this call uses.
-            // Q's last dim is the source of truth for the layer's head_dim
-            // (CUDA-style: kernel addresses K and V via Q's geometry +
-            // ``block_size_override``). K and V caches must still be the
-            // same shape as each other (they share a per-layer allocation
-            // pair), and the per-block element count must equal what the
-            // cache was allocated for so the kernel's block-stride math
-            // lands in the right DRAM region.
+            // Shared-buffer path: the K/V cache was allocated for a different layer's
+            // (block_size, head_dim) shape, and this call reads through its own view.
+            // Q's last dim drives head_dim; block_size_override drives block_size.
+            // K and V caches still share their per-layer allocation pair, and the
+            // per-block element count (num_kv_heads * block_size * head_dim) must equal
+            // what the cache was allocated for.
             TT_FATAL(
                 k_shape[3] == v_shape[3],
-                "K and V cache must have same hidden size in flexible-geometry mode, got {} and {}",
+                "K and V cache must have same hidden size with block_size_override, got {} and {}",
                 k_shape[3],
                 v_shape[3]);
             const uint32_t cache_num_kv_heads = k_shape[1];
@@ -257,11 +251,9 @@ void SdpaDecodeDeviceOperation::validate_on_program_cache_miss(
                 static_cast<uint64_t>(cache_num_kv_heads) * effective_block_size * q_head_dim;
             TT_FATAL(
                 view_elems_per_block == cache_elems_per_block,
-                "paged_scaled_dot_product_attention_decode geometry mismatch: cache holds {} elements per block "
-                "(num_kv_heads={}, block_size={}, head_dim={}) but the call's view is {} elements per block "
-                "(num_kv_heads={}, block_size={}, head_dim={} from Q.padded_shape[-1]). The kernel addresses cache "
-                "blocks at a stride of num_kv_heads * block_size * head_dim, so this product must be preserved "
-                "across views of the same physical buffer.",
+                "paged_scaled_dot_product_attention_decode geometry mismatch: cache has {} elems/block "
+                "(kv_heads={}, block_size={}, head_dim={}) but call view is {} "
+                "(kv_heads={}, block_size={}, head_dim={} from Q.padded_shape[-1]).",
                 cache_elems_per_block,
                 cache_num_kv_heads,
                 cache_block_size,
@@ -503,10 +495,7 @@ ttsl::hash::hash_t SdpaDecodeDeviceOperation::compute_program_hash(
         operation_attributes.use_mla,
         operation_attributes.head_dim_v,
         operation_attributes.sliding_window_size,
-        // ``block_size_override`` enters compile-time kernel args (it
-        // changes ``page_block_size_t``, ``DHt``, and ``St``), so two
-        // calls on the same tensor shapes but with different overrides
-        // must compile distinct programs.
+        // Enters compile-time args (page_block_size_t, DHt, St).
         operation_attributes.block_size_override,
         tensor_args.q,
         tensor_args.k,

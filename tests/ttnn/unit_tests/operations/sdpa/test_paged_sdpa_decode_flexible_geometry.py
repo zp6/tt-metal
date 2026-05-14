@@ -4,30 +4,16 @@
 """Tests for the ``block_size`` override on
 ``ttnn.transformer.paged_scaled_dot_product_attention_decode``.
 
-The op gained an optional ``block_size`` kwarg so callers can read from
-a paged K/V cache buffer that was physically allocated with a different
-``(block_size, head_dim)`` view than the layer's query — as long as
-``num_kv_heads * block_size * head_dim`` (per-block element count) is
-preserved across views. The kernel now sources ``head_dim`` from Q's
-last dim (CUDA-style) and ``block_size`` from the override (else
-``k.padded_shape[2]``), so a layer can attend through its own view onto
-a shared physical buffer.
+vLLM's shared kv-cache groups let multiple attention layers share one physical K/V
+buffer. When those layers disagree on ``(block_size, head_dim)`` — e.g. Gemma4's
+sliding (block=128, head=256) and full (block=64, head=512) layers — the buffer is
+allocated for one layer's shape and the others must read it through their own view.
+The ``block_size`` kwarg lets a call do that: ``head_dim`` comes from Q's last dim,
+``block_size`` from the kwarg, and ``num_kv_heads * block_size * head_dim`` must be
+preserved across views of the same buffer.
 
-Tests:
-
-* ``test_legacy_no_override``: backward compat (no kwarg) on a few
-  ``(block_size, head_dim)`` shape combos.
-* ``test_override_matches_alloc_is_noop``: when ``block_size`` equals
-  the cache's declared block_size, the override path produces bit-
-  identical output to the no-override path.
-* ``test_override_view_full_into_sliding_buffer`` and the symmetric
-  direction: cache allocated under one view, Q + override under the
-  other view; verified against a torch reference computed on the cache
-  bytes re-interpreted through the call view's tile-grid (NOT
-  ``torch.view`` — ttnn's TILE layout is tile-grid-shape-specific; see
-  ``_permute_tile_grid`` docstring).
-* ``test_negative_byte_count_mismatch``: per-block byte invariant
-  violation must raise.
+Coverage: legacy (no kwarg), no-op override (kwarg matches cache shape), override in
+both directions, and a negative case (byte-count mismatch).
 """
 
 import pytest
@@ -41,16 +27,11 @@ from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_
 
 
 def _permute_tile_grid(t, view_block_size, view_head_dim):
-    """Reinterpret a paged-cache torch tensor's last two dims under a
-    different tile-grid.
-
-    See the equivalent helper in
-    ``tests/ttnn/unit_tests/operations/transformers/test_paged_cache_flexible_geometry.py``
-    for the full rationale. Short version: ttnn's TILE layout stores
-    tiles row-major in the cache's *declared* tile-grid; viewing the
-    same bytes under a different ``(block_size, head_dim)`` tile-grid
-    requires a linear-tile-index-preserving permutation, not a plain
-    ``torch.view``.
+    """Reinterpret a paged-cache torch tensor's last two dims under a different
+    tile-grid. ttnn's TILE layout stores tiles row-major in the cache's *declared*
+    tile-grid, so viewing the same bytes under a different ``(block_size, head_dim)``
+    needs a linear-tile-index-preserving permutation, not a ``torch.view``. See
+    ``test_paged_cache_flexible_geometry.py`` for the long version.
     """
     N, KV, alloc_block_size, alloc_head_dim = t.shape
     TILE = 32
@@ -71,13 +52,9 @@ def _permute_tile_grid(t, view_block_size, view_head_dim):
 
 
 def _torch_sdpa_reference(q, k, v, cur_pos, scale):
-    """Causal SDPA reference: q is ``(1, B, num_q_heads, head_dim)``,
-    k/v are ``(B, num_kv_heads, max_seq_len, head_dim)``, ``cur_pos`` is
-    ``[B]`` int (the most-recent token's index, inclusive). Computes
-    attention up to and including ``cur_pos[b]`` for each user.
-
-    Mimics the math the TT op performs so we can compare in fp32.
-    Output shape: ``(1, B, num_q_heads, head_dim_v)``.
+    """Causal SDPA reference in fp32. q is ``(1, B, num_q_heads, head_dim)``, k/v are
+    ``(B, num_kv_heads, max_seq_len, head_dim)``, ``cur_pos[b]`` is the most-recent
+    token index for user b (inclusive). Output: ``(1, B, num_q_heads, head_dim_v)``.
     """
     B = q.shape[1]
     num_q_heads = q.shape[2]
@@ -99,13 +76,8 @@ def _torch_sdpa_reference(q, k, v, cur_pos, scale):
 
 
 def _paged_layout(unshuffled_per_user, page_table, num_kv_heads, block_size, head_dim):
-    """Lay out ``(B, num_kv_heads, max_seq_len, head_dim)`` K (or V) into
-    a paged buffer ``(num_blocks, num_kv_heads, block_size, head_dim)``
-    according to ``page_table``.
-
-    page_table maps virtual block id → physical block id. The output is
-    indexed by physical block id; reading back via the reverse mapping
-    yields the original per-user layout.
+    """Lay out per-user K/V into a paged buffer keyed by physical block id, following
+    ``page_table[user, virtual_block] -> physical_block``.
     """
     B = unshuffled_per_user.shape[0]
     max_num_blocks_per_seq = unshuffled_per_user.shape[2] // block_size
@@ -119,12 +91,7 @@ def _paged_layout(unshuffled_per_user, page_table, num_kv_heads, block_size, hea
 
 
 def _alloc_paged_cache_on_device(num_blocks, num_kv_heads, block_size, head_dim, device, fill=None):
-    """Allocate a paged cache tensor of shape
-    ``(num_blocks, num_kv_heads, block_size, head_dim)`` on device.
-
-    ``fill`` is an optional torch tensor of the same shape; when
-    provided, its values seed the cache (post-tilization).
-    """
+    """Allocate a paged cache on device, optionally seeded from ``fill``."""
     if fill is None:
         fill = torch.randn(num_blocks, num_kv_heads, block_size, head_dim).bfloat16().float()
     cache_tt = ttnn.Tensor(fill, ttnn.bfloat16).to(ttnn.TILE_LAYOUT).to(device)
@@ -140,9 +107,7 @@ def _alloc_paged_cache_on_device(num_blocks, num_kv_heads, block_size, head_dim,
     ids=["b64_d256", "b128_d256", "b64_d512", "b128_d128"],
 )
 def test_legacy_no_override(block_size, head_dim, device):
-    """Existing behavior preserved: no ``block_size`` kwarg → identical
-    to the pre-change op. Guards against silent regression on legacy
-    callers."""
+    """No ``block_size`` kwarg → identical to the pre-change op. Backward-compat guard."""
     torch.manual_seed(0)
     B = 4
     num_kv_heads = 1
@@ -151,7 +116,6 @@ def test_legacy_no_override(block_size, head_dim, device):
     max_num_blocks_per_seq = max_seq_len // block_size
     max_num_blocks = B * max_num_blocks_per_seq
 
-    # Build K, V per user (unshuffled) and a random page_table.
     k_per_user = torch.randn(B, num_kv_heads, max_seq_len, head_dim).bfloat16().float()
     v_per_user = torch.randn(B, num_kv_heads, max_seq_len, head_dim).bfloat16().float()
     page_table = torch.randperm(max_num_blocks, dtype=torch.int32).reshape(B, max_num_blocks_per_seq)
@@ -162,7 +126,6 @@ def test_legacy_no_override(block_size, head_dim, device):
     k_tt, _ = _alloc_paged_cache_on_device(max_num_blocks, num_kv_heads, block_size, head_dim, device, fill=k_paged)
     v_tt, _ = _alloc_paged_cache_on_device(max_num_blocks, num_kv_heads, block_size, head_dim, device, fill=v_paged)
 
-    # Q: [1, B, num_q_heads, head_dim] padded to 32 on dim 2.
     cur_pos = torch.tensor([13 + b * 7 for b in range(B)], dtype=torch.int32)
     q = torch.randn(1, B, num_q_heads, head_dim).bfloat16().float()
     q_padded = torch.nn.functional.pad(q, (0, 0, 0, 32 - num_q_heads), "constant", 0)
@@ -194,10 +157,8 @@ def test_legacy_no_override(block_size, head_dim, device):
 
 
 def test_override_matches_alloc_is_noop(device):
-    """When ``block_size`` equals the cache's declared block_size, the
-    override path must produce a result that PCC-matches the no-override
-    path. Verifies the override plumbing doesn't perturb behaviour when
-    it's a no-op."""
+    """``block_size`` equal to the cache's declared block_size should PCC-match the
+    no-override path — confirms the override plumbing is inert when it's a no-op."""
     torch.manual_seed(1)
     B = 4
     num_kv_heads = 1
@@ -221,7 +182,6 @@ def test_override_matches_alloc_is_noop(device):
         q_padded = torch.nn.functional.pad(q, (0, 0, 0, 32 - num_q_heads), "constant", 0)
         return q, q_padded, cur_pos
 
-    # Same Q + cur_pos for both runs.
     q_torch, q_padded, cur_pos = _build_q()
     cur_pos_tt = ttnn.Tensor(cur_pos, ttnn.int32).to(device)
     scale = 1.0 / (head_dim**0.5)
@@ -232,8 +192,7 @@ def test_override_matches_alloc_is_noop(device):
         exp_approx_mode=False,
     )
 
-    # Two independent runs (separate tensor allocations so the K/V cache
-    # state is identical between them).
+    # Separate tensor allocations per run so K/V cache state is identical between them.
     def _run(use_override):
         k_tt, _ = _alloc_paged_cache_on_device(max_num_blocks, num_kv_heads, block_size, head_dim, device, fill=k_paged)
         v_tt, _ = _alloc_paged_cache_on_device(max_num_blocks, num_kv_heads, block_size, head_dim, device, fill=v_paged)
@@ -265,14 +224,10 @@ def _run_flexible_geometry_test(
     B=4,
     max_seq_len_view=256,
 ):
-    """Shared body for the two flips-view directions.
-
-    Builds a cache allocated under ``(alloc_block_size, alloc_head_dim)``
-    that's pre-filled with random K/V bytes (tilized in alloc's
-    tile-grid). Then runs SDPA decode with ``block_size=view_block_size``
-    and Q sized for ``view_head_dim``. The reference re-interprets those
-    same DRAM bytes through the view's tile-grid (via
-    ``_permute_tile_grid``) and computes torch attention on the result.
+    """Shared body for the two flip-view directions. Pre-fills a cache allocated under
+    ``(alloc_block_size, alloc_head_dim)``, runs SDPA decode with the view's
+    ``block_size`` and Q's ``head_dim``, and compares against a torch reference computed
+    on the same DRAM bytes re-interpreted through the view's tile-grid.
     """
     num_kv_heads = 1
     num_q_heads = num_kv_heads
@@ -281,9 +236,7 @@ def _run_flexible_geometry_test(
     assert max_num_blocks_per_seq * view_block_size == max_seq_len_view
     max_num_blocks = B * max_num_blocks_per_seq
 
-    # Pre-fill cache with random bytes laid out in alloc's tile-grid
-    # (this is what a shared buffer looks like when allocated by a
-    # peer layer of a different spec).
+    # Pre-fill cache in alloc's tile-grid (simulating a peer layer's allocation).
     k_alloc = torch.randn(max_num_blocks, num_kv_heads, alloc_block_size, alloc_head_dim).bfloat16().float()
     v_alloc = torch.randn(max_num_blocks, num_kv_heads, alloc_block_size, alloc_head_dim).bfloat16().float()
     k_tt, _ = _alloc_paged_cache_on_device(
@@ -293,19 +246,15 @@ def _run_flexible_geometry_test(
         max_num_blocks, num_kv_heads, alloc_block_size, alloc_head_dim, device, fill=v_alloc
     )
 
-    # Re-interpret the SAME bytes under the view's tile-grid — that's
-    # what the layer's SDPA call (with override) will read.
+    # Same bytes, reinterpreted through the view's tile-grid — what SDPA (with
+    # block_size=view_block_size) will read.
     k_view = _permute_tile_grid(k_alloc, view_block_size, view_head_dim)
     v_view = _permute_tile_grid(v_alloc, view_block_size, view_head_dim)
 
-    # The page_table indexes the view's blocks (each user reads through
-    # its own per-virtual-block sequence). Per-block bytes match, so the
-    # block_id semantics carry over from alloc.
     page_table = torch.arange(max_num_blocks, dtype=torch.int32).reshape(B, max_num_blocks_per_seq)
     page_table_tt = ttnn.Tensor(page_table, ttnn.int32).to(device)
 
-    # Reconstruct per-user K/V in the view's coord system by inverting
-    # the page_table (block_id → which user/virtual-block).
+    # Reconstruct per-user K/V in view coords by inverting page_table.
     k_per_user = torch.zeros(B, num_kv_heads, max_seq_len_view, view_head_dim, dtype=torch.float32)
     v_per_user = torch.zeros(B, num_kv_heads, max_seq_len_view, view_head_dim, dtype=torch.float32)
     for b in range(B):
@@ -346,9 +295,8 @@ def _run_flexible_geometry_test(
 
 
 def test_override_view_full_into_sliding_buffer(device):
-    """Cache allocated sliding (block=128, head=256); SDPA reads with
-    full view (block=64, head=512) via override. Verifies the kernel
-    addresses the right DRAM bytes for the view's geometry."""
+    """Cache allocated sliding (block=128, head=256); SDPA reads via override with full
+    view (block=64, head=512). Canonical Gemma4 scenario."""
     torch.manual_seed(2)
     _run_flexible_geometry_test(
         device,
@@ -360,8 +308,8 @@ def test_override_view_full_into_sliding_buffer(device):
 
 
 def test_override_view_sliding_into_full_buffer(device):
-    """Symmetric: cache allocated full (block=64, head=512); SDPA reads
-    with sliding view (block=128, head=256) via override."""
+    """Symmetric: cache allocated full (block=64, head=512); SDPA reads sliding view
+    (block=128, head=256) via override."""
     torch.manual_seed(3)
     _run_flexible_geometry_test(
         device,
@@ -373,16 +321,14 @@ def test_override_view_sliding_into_full_buffer(device):
 
 
 def test_negative_byte_count_mismatch(device):
-    """An override that breaks per-block byte invariant must be rejected
-    at validation time, not silently corrupt the read."""
+    """Override breaking the per-block byte invariant must be rejected at validation."""
     torch.manual_seed(4)
     B = 2
     num_kv_heads = 1
     num_q_heads = 1
-    # Cache: 1 * 64 * 512 = 32768 elem/block.
+    # Cache: 32768 elem/block. Call view: 65536 (mismatched).
     alloc_block_size = 64
     alloc_head_dim = 512
-    # Call: 1 * 256 * 256 = 65536 — DOUBLE the bytes.
     view_block_size = 256
     view_head_dim = 256
     max_num_blocks = 4
